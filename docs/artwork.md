@@ -1,0 +1,7 @@
+# Deepdale track artwork
+
+The built-in image generation tool produced the illustration for the sign-in screen and TV race card. The optimised WebP is stored at [static/track.webp](../static/track.webp). The small gold greyhound mark is an original [SVG](../static/hound.svg). Both are served locally.
+
+## Generation prompt
+
+Wide landscape 16:9 full-bleed original sports illustration for Deepdale Dog Track. A beautiful British greyhound race on a floodlit oval sand track at night, low trackside perspective. Two lean racing greyhounds sprint towards the right, striking close up 3/4 profile, a black greyhound in a rich plain red racing vest is leading, sharp ivory highlights, sleek aerodynamic silhouette, long muzzle and ears swept back, a smaller cream hound in blue trailing. Anatomically correct extended running stride, sand kicking up in gold flecks. The lead dog's head near 77% across and 42% down the image, keep subjects grouped to right half and middle. The left third stays very dark deep racing green with quiet negative space, track rails sweeping in for speed, grandstand and warm cream floodlights in the distance, dramatic evening sky. Sophisticated vintage British railway poster meets contemporary bold graphic editorial sports art, hand screen printed ink, large confident shapes, fine halftone grit, finely crafted animal details. Restricted palette of near black evergreen, emerald, ivory, ochre gold with red and blue accents. No letters, no text or numbers, no logos or signs, no borders, no interface.

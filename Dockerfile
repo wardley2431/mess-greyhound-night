@@ -7,7 +7,7 @@ ENV RACE_PORT=8000
 
 WORKDIR /app
 
-COPY server.py README.md ./
+COPY server.py admin.html README.md rehearsal.py ./
 COPY static ./static
 
 RUN useradd --create-home --shell /usr/sbin/nologin raceapp \

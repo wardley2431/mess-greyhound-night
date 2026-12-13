@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import calendar
+from collections import Counter
 import copy
 import csv
 import io
@@ -9,10 +10,12 @@ import mimetypes
 import os
 import random
 import re
+import secrets
 import threading
 import time
 import uuid
 from http import HTTPStatus
+from http.cookies import SimpleCookie, CookieError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -25,6 +28,9 @@ DATA_DIR = ROOT / "data"
 STATE_FILE = DATA_DIR / "race-night-state.json"
 STATE_LOCK = threading.RLock()
 
+TRACK_NAME = "Deepdale Dog Track"
+ADMIN_SESSIONS: dict[str, float] = {}
+SESSION_TTL = 12 * 3600
 DEFAULT_STARTING_BALANCE = 25
 DEFAULT_RACE_COUNT = 10
 DEFAULT_MAX_RACE_STAKE = 10
@@ -63,6 +69,36 @@ DOGS: list[dict[str, Any]] = [
     {"dogId": 28, "name": "Knock Off", "age": 6},
     {"dogId": 29, "name": "Muster Parade", "age": 4},
     {"dogId": 30, "name": "Eyebrows Gen", "age": 3},
+    {"dogId": 31, "name": "Double Time", "age": 4},
+    {"dogId": 32, "name": "Last Post", "age": 6},
+    {"dogId": 33, "name": "Stand Easy", "age": 2},
+    {"dogId": 34, "name": "Tabs In", "age": 5},
+    {"dogId": 35, "name": "Kit Muster", "age": 3},
+    {"dogId": 36, "name": "Tea Boat", "age": 4},
+    {"dogId": 37, "name": "Mess President", "age": 3},
+    {"dogId": 38, "name": "Early Knock", "age": 4},
+    {"dogId": 39, "name": "Quick March", "age": 6},
+    {"dogId": 40, "name": "Leave Pass", "age": 2},
+    {"dogId": 41, "name": "Skipper's Orders", "age": 5},
+    {"dogId": 42, "name": "Parade Square", "age": 3},
+    {"dogId": 43, "name": "Welfare Wagon", "age": 4},
+    {"dogId": 44, "name": "Brass Hat", "age": 3},
+    {"dogId": 45, "name": "Dawn Patrol", "age": 4},
+    {"dogId": 46, "name": "Rig Run", "age": 6},
+    {"dogId": 47, "name": "Royal Salute", "age": 2},
+    {"dogId": 48, "name": "Sick Parade", "age": 5},
+    {"dogId": 49, "name": "Wrong Rig", "age": 3},
+    {"dogId": 50, "name": "First Light", "age": 4},
+    {"dogId": 51, "name": "Wet Parade", "age": 3},
+    {"dogId": 52, "name": "Tea Break", "age": 4},
+    {"dogId": 53, "name": "Shore Leave", "age": 6},
+    {"dogId": 54, "name": "Scran Time", "age": 2},
+    {"dogId": 55, "name": "Steady On", "age": 5},
+    {"dogId": 56, "name": "Port Out", "age": 3},
+    {"dogId": 57, "name": "Stand By", "age": 4},
+    {"dogId": 58, "name": "Marching Orders", "age": 3},
+    {"dogId": 59, "name": "Deck Dash", "age": 4},
+    {"dogId": 60, "name": "Late for Roll Call", "age": 6},
 ]
 
 VIDEO_EXTENSIONS = {".mp4", ".m4v", ".webm", ".ogv"}
@@ -101,6 +137,8 @@ def random_pin() -> str:
 
 
 def bounded_int(value: Any, field_name: str, *, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool) or isinstance(value, float) and not value.is_integer():
+        raise ApiError(f"{field_name} must be a whole number")
     try:
         numeric = int(value)
     except (TypeError, ValueError) as exc:
@@ -119,37 +157,59 @@ def clean_text(value: Any, field_name: str, *, maximum: int = 120) -> str:
     return text
 
 
-def build_lineups(race_count: int = DEFAULT_RACE_COUNT, seed: int | None = None) -> list[list[dict[str, Any]]]:
-    generator = random.Random(seed if seed is not None else time.time_ns())
-    needed = race_count * 6
-    copies = max(1, (needed + len(DOGS) - 1) // len(DOGS))
+def build_lineups(
+    race_count: int = DEFAULT_RACE_COUNT, seed: int | None = None,
+    dogs: list[dict[str, Any]] | None = None,
+) -> list[list[dict[str, Any]]]:
+    generator = random.Random(seed)
+    pool = list(dogs or DOGS)
+    lineups = []
+    for index in range(race_count):
+        start = index * 6 % len(pool)
+        if start == 0:
+            generator.shuffle(pool)
+        lineups.append([
+            {**dog, "trap": trap}
+            for trap, dog in enumerate(pool[start:start + 6], start=1)
+        ])
+    return lineups
 
-    for _ in range(500):
-        race_pool = [copy.deepcopy(dog) for _ in range(copies) for dog in DOGS]
-        generator.shuffle(race_pool)
-        lineups: list[list[dict[str, Any]]] = []
-        valid = True
-        for race_index in range(race_count):
-            selected = race_pool[race_index * 6 : race_index * 6 + 6]
-            dog_ids = [dog["dogId"] for dog in selected]
-            if len(selected) < 6 or len(dog_ids) != len(set(dog_ids)):
-                valid = False
-                break
-            lineups.append(
-                [
-                    {
-                        "trap": trap,
-                        "dogId": dog["dogId"],
-                        "name": dog["name"],
-                        "age": dog["age"],
-                    }
-                    for trap, dog in enumerate(selected, start=1)
-                ]
-            )
-        if valid:
-            return lineups
 
-    raise RuntimeError("Could not build valid race lineups")
+def editable_card(race: dict[str, Any]) -> bool:
+    return race["status"] in {"open", "pending"} and not race["bets"] and not race.get("bettingClosesAt")
+
+
+def upgrade_lineups(state: dict[str, Any]) -> None:
+    """Replace repeats on upcoming legacy cards. Never rewrite a card with betting history."""
+    races = state["races"]
+    for first in range(0, len(races), 10):
+        group = races[first:first + 10]
+        used = {dog["dogId"] for race in group if not editable_card(race) for dog in race["lineup"]}
+        reserved = {dog["dogId"] for race in group for dog in race["lineup"]}
+        spares = iter(dog for dog in state["dogs"] if dog["dogId"] not in reserved)
+        for race in group:
+            if editable_card(race):
+                for dog in race["lineup"]:
+                    if dog["dogId"] in used:
+                        dog.update(next(spares))
+                    used.add(dog["dogId"])
+
+
+def rename_dog(state: dict[str, Any], payload: dict[str, Any]) -> None:
+    dog_id = bounded_int(payload.get("dogId"), "Dog number", minimum=1, maximum=len(state["dogs"]))
+    name = " ".join(clean_text(payload.get("name"), "Dog name", maximum=32).split())
+    for other in state["dogs"]:
+        if other["dogId"] != dog_id and other["name"].casefold() == name.casefold():
+            raise ApiError("That dog name is already in use")
+    for race in state["races"]:
+        if editable_card(race) and any(d["dogId"] == dog_id for d in race["lineup"]):
+            if any(d["dogId"] != dog_id and d["name"].casefold() == name.casefold() for d in race["lineup"]):
+                raise ApiError("That name is already on the race card")
+            for entry in race["lineup"]:
+                if entry["dogId"] == dog_id:
+                    entry["name"] = name
+    dog = next(item for item in state["dogs"] if item["dogId"] == dog_id)
+    dog["name"] = name
 
 
 def local_video_path(source: str) -> Path | None:
@@ -230,12 +290,13 @@ def sync_video_library(state: dict[str, Any]) -> bool:
 
 def new_event_state(
     *,
-    event_name: str = "Mess Greyhound Night",
+    event_name: str = TRACK_NAME,
     starting_balance: int = DEFAULT_STARTING_BALANCE,
     max_race_stake: int = DEFAULT_MAX_RACE_STAKE,
     betting_countdown_seconds: int = DEFAULT_BETTING_COUNTDOWN_SECONDS,
     race_count: int = DEFAULT_RACE_COUNT,
     seed: int | None = None,
+    dogs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     starting_balance = max(1, int(starting_balance))
     max_race_stake = max(1, int(max_race_stake))
@@ -243,7 +304,8 @@ def new_event_state(
     race_count = max(1, min(30, int(race_count)))
     created = now_iso()
     races = []
-    for index, lineup in enumerate(build_lineups(race_count, seed), start=1):
+    roster = copy.deepcopy(dogs or DOGS)
+    for index, lineup in enumerate(build_lineups(race_count, seed, roster), start=1):
         races.append(
             {
                 "raceNumber": index,
@@ -263,7 +325,8 @@ def new_event_state(
             }
         )
     state = {
-        "schemaVersion": 1,
+        "schemaVersion": 2,
+        "dogs": roster,
         "event": {
             "name": event_name,
             "startingBalance": starting_balance,
@@ -294,7 +357,7 @@ def migrate_state(state: dict[str, Any]) -> dict[str, Any]:
     state.setdefault(
         "event",
         {
-            "name": "Mess Greyhound Night",
+            "name": TRACK_NAME,
             "startingBalance": DEFAULT_STARTING_BALANCE,
             "maxRaceStake": DEFAULT_MAX_RACE_STAKE,
             "bettingCountdownSeconds": DEFAULT_BETTING_COUNTDOWN_SECONDS,
@@ -307,9 +370,11 @@ def migrate_state(state: dict[str, Any]) -> dict[str, Any]:
     state["event"].setdefault("maxRaceStake", DEFAULT_MAX_RACE_STAKE)
     state["event"].setdefault("bettingCountdownSeconds", DEFAULT_BETTING_COUNTDOWN_SECONDS)
     for player in state["players"]:
-        player.setdefault("id", make_id("player"))
+        if "id" not in player:
+            player["id"] = make_id("player")
         player.setdefault("reference", 0)
-        player.setdefault("pin", random_pin())
+        if "pin" not in player:
+            player["pin"] = random_pin()
         player.setdefault("startingBalance", DEFAULT_STARTING_BALANCE)
         player.setdefault("balance", player["startingBalance"])
         player.setdefault("active", True)
@@ -326,6 +391,12 @@ def migrate_state(state: dict[str, Any]) -> dict[str, Any]:
         race.setdefault("closedAt", None)
         race.setdefault("videoDrawnAt", None)
         race.setdefault("resultedAt", None)
+    if "dogs" not in state:
+        state["dogs"] = copy.deepcopy(DOGS)
+        upgrade_lineups(state)
+        if state["event"].get("name") == "Mess Greyhound Night":
+            state["event"]["name"] = TRACK_NAME
+    state["schemaVersion"] = 2
     return state
 
 
@@ -335,8 +406,10 @@ def load_state_unlocked() -> dict[str, Any]:
         save_state_unlocked(state)
         return state
     with STATE_FILE.open("r", encoding="utf-8") as handle:
-        state = migrate_state(json.load(handle))
-    if sync_video_library(state):
+        state = json.load(handle)
+    legacy = "dogs" not in state
+    migrate_state(state)
+    if sync_video_library(state) or legacy:
         save_state_unlocked(state)
     return state
 
@@ -346,9 +419,26 @@ def save_state_unlocked(state: dict[str, Any]) -> None:
     state["event"]["updatedAt"] = now_iso()
     temp_path = STATE_FILE.with_suffix(".tmp")
     with temp_path.open("w", encoding="utf-8") as handle:
-        json.dump(state, handle, indent=2)
+        handle.write(json.dumps(state, separators=(",", ":")))
         handle.write("\n")
     temp_path.replace(STATE_FILE)
+    global _phone_snapshot
+    _phone_snapshot = None
+
+
+# Phones poll every second. Reuse the last committed state until a write invalidates
+# it. An admin or TV refresh still scans the video folder. Always hold STATE_LOCK.
+_phone_snapshot: dict[str, Any] | None = None
+
+
+def phone_state_unlocked() -> dict[str, Any]:
+    global _phone_snapshot
+    if _phone_snapshot is None:
+        _phone_snapshot = load_state_unlocked()
+    state = _phone_snapshot
+    if apply_race_timers(state):
+        save_state_unlocked(state)
+    return state
 
 
 def find_race(state: dict[str, Any], race_number: Any | None = None) -> dict[str, Any]:
@@ -389,14 +479,14 @@ def authenticate_punter(state: dict[str, Any], payload: dict[str, Any]) -> dict[
 
 
 def is_admin_login(payload: dict[str, Any]) -> bool:
-    reference = str(payload.get("reference") or "").strip().lower()
+    reference = str(payload.get("reference", "")).strip().lower()
     pin = str(payload.get("pin") or "").strip()
     admin_references = {ADMIN_REFERENCE.lower(), "admin"}
     return reference in admin_references and pin == ADMIN_PIN
 
 
 def authenticate_login(state: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-    reference = str(payload.get("reference") or "").strip().lower()
+    reference = str(payload.get("reference", "")).strip().lower()
     if is_admin_login(payload):
         return {"role": "admin"}
     if reference in {ADMIN_REFERENCE.lower(), "admin"}:
@@ -518,6 +608,7 @@ def summarized_state(state: dict[str, Any], *, include_private: bool = False) ->
     totals = player_totals(view)
 
     for race in view["races"]:
+        race["maxRaceStake"] = race_limit(state, race)
         race["pool"] = race_pool(race)
         race["totalsByTrap"] = race_totals_by_trap(race)
         if race.get("winningTrap") and not race.get("winningDog"):
@@ -552,6 +643,7 @@ def summarized_state(state: dict[str, Any], *, include_private: bool = False) ->
             video["problem"] = video_problem(video)
             video["ready"] = video["problem"] is None
     if not include_private:
+        view.pop("dogs", None)
         view["videoLibrary"] = []
         view.pop("excludedVideoSources", None)
         for race in view["races"]:
@@ -561,10 +653,22 @@ def summarized_state(state: dict[str, Any], *, include_private: bool = False) ->
 
 
 def punter_summary(state: dict[str, Any], player: dict[str, Any]) -> dict[str, Any]:
-    public = summarized_state(state)
-    public_player = next(
-        item for item in public["players"] if item["id"] == player["id"]
-    )
+    # Only send this punter their own slips and the live totals for all six traps.
+    # Avoid copying the entire evening's ledger for every phone every second.
+    race = find_race(state)
+    current = {key: race[key] for key in (
+        "raceNumber", "status", "lineup", "bettingClosesAt", "winningTrap", "winningDog"
+    )}
+    current["maxRaceStake"] = race_limit(state, race)
+    current["pool"] = race_pool(race)
+    current["totalsByTrap"] = race_totals_by_trap(race)
+    current["bets"] = [bet for bet in race["bets"] if bet["playerId"] == player["id"]]
+    winnings = Counter()
+    for item in state["races"]:
+        for payout in item["payouts"]:
+            winnings[payout["playerId"]] += payout["amount"]
+    leaders = sorted(state["players"], key=lambda p: (-p["balance"], -winnings[p["id"]], p["reference"]))[:10]
+    public_player = {k: v for k, v in player.items() if k != "pin"}
     my_bets = []
     race_summaries = []
     for race in state["races"]:
@@ -600,14 +704,14 @@ def punter_summary(state: dict[str, Any], player: dict[str, Any]) -> dict[str, A
                 }
             )
     return {
-        "event": public["event"],
-        "currentRace": public["currentRace"],
+        "event": state["event"],
+        "currentRace": current,
         "player": public_player,
-        "leaderboard": public["leaderboard"][:10],
+        "leaderboard": [{k: p[k] for k in ("reference", "name", "balance")} for p in leaders],
         "myCurrentBets": [
             bet
             for bet in my_bets
-            if bet["raceNumber"] == public["currentRace"]["raceNumber"]
+            if bet["raceNumber"] == current["raceNumber"]
         ],
         "myBets": my_bets,
         "myRaceSummaries": race_summaries,
@@ -701,12 +805,40 @@ def update_event(state: dict[str, Any], payload: dict[str, Any]) -> None:
             maximum=10_000,
         )
     if "maxRaceStake" in payload:
-        state["event"]["maxRaceStake"] = bounded_int(
+        limit = bounded_int(
             payload.get("maxRaceStake"),
             "Maximum race stake",
             minimum=1,
             maximum=10_000,
         )
+        for race in state["races"]:
+            if "maxRaceStake" not in race and race["status"] == "open":
+                check_stakes(race, limit)
+            if race["status"] not in {"pending", "open"}:
+                race.setdefault("maxRaceStake", race_limit(state, race))
+        state["event"]["maxRaceStake"] = limit
+
+
+def race_limit(state: dict[str, Any], race: dict[str, Any]) -> int:
+    return int(race.get("maxRaceStake", state["event"]["maxRaceStake"]))
+
+
+def check_stakes(race: dict[str, Any], limit: int) -> None:
+    totals = Counter()
+    for bet in race["bets"]:
+        totals[bet["playerId"]] += bet["stake"]
+    highest = max(totals.values(), default=0)
+    if highest > limit:
+        raise ApiError(f"A punter has already staked {highest} MC in race {race['raceNumber']}. Set at least {highest} MC.")
+
+
+def update_race_limit(state: dict[str, Any], payload: dict[str, Any]) -> None:
+    race = find_race(state, payload.get("raceNumber"))
+    if state["event"]["status"] == "final" or race["status"] not in {"pending", "open"}:
+        raise ApiError("Only open or upcoming races can have their limit changed")
+    limit = bounded_int(payload.get("maxRaceStake"), "Race limit", minimum=1, maximum=10_000)
+    check_stakes(race, limit)
+    race["maxRaceStake"] = limit
 
 
 def open_betting(state: dict[str, Any], payload: dict[str, Any]) -> None:
@@ -814,7 +946,7 @@ def draw_video(state: dict[str, Any], payload: dict[str, Any]) -> None:
 
 def place_bet(state: dict[str, Any], payload: dict[str, Any]) -> None:
     race = find_race(state, payload.get("raceNumber"))
-    if race["status"] != "open":
+    if state["event"]["status"] == "final" or race["status"] != "open":
         raise ApiError("Betting is closed for this race")
 
     player = find_player(state, payload.get("playerId"))
@@ -824,7 +956,7 @@ def place_bet(state: dict[str, Any], payload: dict[str, Any]) -> None:
     trap = bounded_int(payload.get("trap"), "Trap", minimum=1, maximum=6)
     dog = dog_for_trap(race, trap)
     stake = bounded_int(payload.get("stake"), "Stake", minimum=1, maximum=10_000)
-    max_race_stake = int(state["event"].get("maxRaceStake", DEFAULT_MAX_RACE_STAKE))
+    max_race_stake = race_limit(state, race)
     already_staked = race_stake_for_player(race, player["id"])
     if already_staked + stake > max_race_stake:
         remaining = max(0, max_race_stake - already_staked)
@@ -863,6 +995,26 @@ def place_punter_bet(state: dict[str, Any], payload: dict[str, Any]) -> dict[str
         },
     )
     return player
+
+
+def commit_phone_bet_unlocked(payload: dict[str, Any]) -> dict[str, Any]:
+    # Only copy the records changed by this bet. Failed validation or a disk error
+    # must leave the last committed snapshot untouched for other punters.
+    global _phone_snapshot
+    original = phone_state_unlocked()
+    player = authenticate_punter(original, payload).copy()
+    race = find_race(original, payload.get("raceNumber"))
+    updated = {**race, "bets": list(race["bets"])}
+    state = {
+        **original,
+        "event": original["event"].copy(),
+        "players": [player if p["id"] == player["id"] else p for p in original["players"]],
+        "races": [updated if r is race else r for r in original["races"]],
+    }
+    place_bet(state, {**payload, "playerId": player["id"]})
+    save_state_unlocked(state)
+    _phone_snapshot = state
+    return punter_summary(state, player)
 
 
 def void_bet(state: dict[str, Any], payload: dict[str, Any]) -> None:
@@ -980,11 +1132,14 @@ def finalise_event(state: dict[str, Any], payload: dict[str, Any]) -> None:
     unfinished = [race["raceNumber"] for race in state["races"] if race["status"] != "resulted"]
     if unfinished and not payload.get("force"):
         raise ApiError("There are unfinished races")
+    current = find_race(state)
+    if current["status"] == "open":
+        close_betting(state, {})
     state["event"]["status"] = "final"
 
 
-def reset_event_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    name = str(payload.get("name") or "Mess Greyhound Night").strip() or "Mess Greyhound Night"
+def reset_event_from_payload(payload: dict[str, Any], dogs: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    name = str(payload.get("name") or TRACK_NAME).strip() or TRACK_NAME
     starting_balance = bounded_int(
         payload.get("startingBalance", DEFAULT_STARTING_BALANCE),
         "Starting balance",
@@ -1018,11 +1173,12 @@ def reset_event_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
         betting_countdown_seconds=betting_countdown_seconds,
         race_count=race_count,
         seed=numeric_seed,
+        dogs=dogs,
     )
 
 
 def reset_event_preserving_videos(state: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
-    replacement = reset_event_from_payload(payload)
+    replacement = reset_event_from_payload(payload, state.get("dogs"))
     replacement["videoLibrary"] = copy.deepcopy(state["videoLibrary"])
     replacement["excludedVideoSources"] = copy.deepcopy(state.get("excludedVideoSources", []))
     sync_video_library(replacement)
@@ -1075,11 +1231,72 @@ def ledger_csv(state: dict[str, Any]) -> bytes:
     return output.getvalue().encode("utf-8")
 
 
+class RaceServer(ThreadingHTTPServer):
+    request_queue_size = 256
+
+
 class RaceNightHandler(BaseHTTPRequestHandler):
-    server_version = "MessRaceNight/1.0"
+    server_version = "Deepdale/2.0"
+    protocol_version = "HTTP/1.1"
+    timeout = 30
+    disable_nagle_algorithm = True
+    session_name = "deepdale_admin"
+
+    def handle(self) -> None:
+        try:
+            super().handle()
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+            # A TV or phone can leave a previously idle keep-alive connection.
+            self.close_connection = True
+
+    def session_token(self) -> str:
+        cookies = SimpleCookie()
+        try:
+            cookies.load(self.headers.get("Cookie", ""))
+        except CookieError:
+            return ""
+        cookie = cookies.get(self.session_name)
+        return cookie.value if cookie else ""
+
+    def is_admin(self) -> bool:
+        with STATE_LOCK:
+            return ADMIN_SESSIONS.get(self.session_token(), 0) > time.monotonic()
+
+    def login_cookie(self) -> str:
+        token = secrets.token_urlsafe(32)
+        now = time.monotonic()
+        with STATE_LOCK:
+            for key, expires in list(ADMIN_SESSIONS.items()):
+                if now >= expires:
+                    del ADMIN_SESSIONS[key]
+            ADMIN_SESSIONS[token] = now + SESSION_TTL
+        return f"{self.session_name}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_TTL}"
+
+    def deny_admin(self) -> None:
+        self.send_json({"error": "Please log in as the organiser."}, HTTPStatus.UNAUTHORIZED)
+
+    def serve_admin(self) -> None:
+        if not self.is_admin():
+            self.send_response(HTTPStatus.SEE_OTHER)
+            self.send_header("Location", "/?login=admin")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        data = (ROOT / "admin.html").read_bytes()
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
 
     post_routes: dict[str, Callable[[dict[str, Any], dict[str, Any]], None]] = {
         "/api/event/update": update_event,
+        "/api/dogs/rename": rename_dog,
+        "/api/races/limit": update_race_limit,
         "/api/players/add": add_player,
         "/api/players/adjust": adjust_player,
         "/api/players/remove": remove_player,
@@ -1101,119 +1318,80 @@ class RaceNightHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         if parsed.path == "/api/health":
-            self.send_json({"ok": True, "service": "mess-race-night", "dependencies": "standard-library"})
+            self.send_json({"ok": True, "service": "mess-race-night", "track": TRACK_NAME, "dependencies": "standard-library"})
             return
-        if parsed.path == "/api/state":
+        if parsed.path == "/admin":
+            self.serve_admin()
+            return
+        if parsed.path in {"/api/state", "/api/admin/state", "/api/export/ledger.csv"}:
+            if parsed.path != "/api/state" and not self.is_admin():
+                self.deny_admin()
+                return
             with STATE_LOCK:
                 state = load_state_unlocked()
                 if apply_race_timers(state):
                     save_state_unlocked(state)
-                self.send_json(summarized_state(state))
-            return
-        if parsed.path == "/api/admin/state":
-            with STATE_LOCK:
-                state = load_state_unlocked()
-                if apply_race_timers(state):
-                    save_state_unlocked(state)
-                self.send_json(summarized_state(state, include_private=True))
-            return
-        if parsed.path == "/api/export/ledger.csv":
-            with STATE_LOCK:
-                state = load_state_unlocked()
-                if apply_race_timers(state):
-                    save_state_unlocked(state)
-                self.send_bytes(ledger_csv(state), "text/csv; charset=utf-8", "mess-race-ledger.csv")
+            if parsed.path == "/api/export/ledger.csv":
+                self.send_bytes(ledger_csv(state), "text/csv; charset=utf-8", "deepdale-ledger.csv")
+            else:
+                self.send_json(summarized_state(state, include_private=parsed.path == "/api/admin/state"))
             return
         self.serve_static(parsed.path)
 
     def do_POST(self) -> None:
-        parsed = urlparse(self.path)
-        if parsed.path == "/api/event/reset":
-            try:
-                payload = self.read_json()
-                self.send_json(mutate_state(lambda state: reset_event_preserving_videos(state, payload), include_private=True))
-            except ApiError as exc:
-                self.send_json({"error": str(exc)}, status=exc.status)
-            except Exception as exc:
-                self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-            return
-        if parsed.path == "/api/login":
-            self.handle_login()
-            return
-        if parsed.path == "/api/punter/login":
-            self.handle_punter_login()
-            return
-        if parsed.path == "/api/punter/state":
-            self.handle_punter_state()
-            return
-        if parsed.path == "/api/punter/bet":
-            self.handle_punter_bet()
-            return
-
-        route = self.post_routes.get(parsed.path)
-        if route is None:
-            self.send_error(HTTPStatus.NOT_FOUND, "Not found")
-            return
+        path = urlparse(self.path).path
+        cookie = None
         try:
+            # Consume the request before sending any response on a reusable connection.
             payload = self.read_json()
-            self.send_json(mutate_state(lambda state: route(state, payload), include_private=True))
+            if path == "/api/logout":
+                with STATE_LOCK:
+                    ADMIN_SESSIONS.pop(self.session_token(), None)
+                cookie = f"{self.session_name}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+                result = {"ok": True}
+            elif path == "/api/login":
+                with STATE_LOCK:
+                    result = authenticate_login(phone_state_unlocked(), payload)
+                if result["role"] == "admin":
+                    cookie = self.login_cookie()
+            elif path in {"/api/punter/login", "/api/punter/state"}:
+                with STATE_LOCK:
+                    state = phone_state_unlocked()
+                    result = punter_summary(state, authenticate_punter(state, payload))
+            elif path == "/api/punter/bet":
+                with STATE_LOCK:
+                    result = commit_phone_bet_unlocked(payload)
+            elif path in self.post_routes or path == "/api/event/reset":
+                if not self.is_admin():
+                    self.deny_admin()
+                    return
+                if self.headers.get_content_type() != "application/json":
+                    raise ApiError("Send JSON", HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+                route = reset_event_preserving_videos if path == "/api/event/reset" else self.post_routes[path]
+                result = mutate_state(lambda state: route(state, payload), include_private=True)
+            else:
+                raise ApiError("Not found", HTTPStatus.NOT_FOUND)
         except ApiError as exc:
             self.send_json({"error": str(exc)}, status=exc.status)
-        except Exception as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-
-    def handle_punter_login(self) -> None:
-        try:
-            payload = self.read_json()
-            with STATE_LOCK:
-                state = load_state_unlocked()
-                if apply_race_timers(state):
-                    save_state_unlocked(state)
-                player = authenticate_punter(state, payload)
-                self.send_json(punter_summary(state, player))
-        except ApiError as exc:
-            self.send_json({"error": str(exc)}, status=exc.status)
-        except Exception as exc:
-            self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-
-    def handle_login(self) -> None:
-        try:
-            payload = self.read_json()
-            with STATE_LOCK:
-                state = load_state_unlocked()
-                if apply_race_timers(state):
-                    save_state_unlocked(state)
-                self.send_json(authenticate_login(state, payload))
-        except ApiError as exc:
-            self.send_json({"error": str(exc)}, status=exc.status)
-        except Exception as exc:
-            self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-
-    def handle_punter_state(self) -> None:
-        self.handle_punter_login()
-
-    def handle_punter_bet(self) -> None:
-        try:
-            payload = self.read_json()
-            with STATE_LOCK:
-                state = load_state_unlocked()
-                timer_changed = apply_race_timers(state)
-                try:
-                    player = place_punter_bet(state, payload)
-                except Exception:
-                    if timer_changed:
-                        save_state_unlocked(state)
-                    raise
-                save_state_unlocked(state)
-                self.send_json(punter_summary(state, player))
-        except ApiError as exc:
-            self.send_json({"error": str(exc)}, status=exc.status)
-        except Exception as exc:
-            self.send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+        except OSError:
+            self.send_json({"error": "Could not access the event data. Check disk space and permissions."},
+                           status=HTTPStatus.INTERNAL_SERVER_ERROR)
+        else:
+            self.send_json(result, cookie=cookie)
 
     def read_json(self) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0"))
-        if length > 1_000_000:
+        if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) > 1:
+            self.close_connection = True
+            raise ApiError("Unsupported body encoding")
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError as exc:
+            self.close_connection = True
+            raise ApiError("Invalid request size") from exc
+        if length < 0 or length > 1_000_000:
+            self.close_connection = True
             raise ApiError("Request body is too large", HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
         if length == 0:
             return {}
@@ -1223,10 +1401,13 @@ class RaceNightHandler(BaseHTTPRequestHandler):
         return payload
 
     def do_HEAD(self) -> None:
+        if urlparse(self.path).path == "/admin":
+            self.serve_admin()
+            return
         self.serve_static(urlparse(self.path).path)
 
     def serve_static(self, path: str) -> None:
-        if path in {"", "/", "/admin", "/display", "/punter"}:
+        if path in {"", "/", "/display", "/punter"}:
             path = "/index.html"
         requested = (STATIC_DIR / unquote(path).lstrip("/")).resolve()
         try:
@@ -1292,11 +1473,15 @@ class RaceNightHandler(BaseHTTPRequestHandler):
                     self.wfile.write(chunk)
                     remaining -= len(chunk)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                pass
+                self.close_connection = True
 
-    def send_json(self, payload: dict[str, Any], status: HTTPStatus = HTTPStatus.OK) -> None:
+    def send_json(self, payload: dict[str, Any], status: HTTPStatus = HTTPStatus.OK, *, cookie: str | None = None) -> None:
         data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
@@ -1313,7 +1498,9 @@ class RaceNightHandler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def log_message(self, format: str, *args: Any) -> None:
-        print(f"{self.address_string()} - {format % args}")
+        polling = getattr(self, "path", "") in {"/api/punter/state", "/api/state", "/api/admin/state"}
+        if not polling or len(args) < 2 or str(args[1]) != "200":
+            super().log_message(format, *args)
 
 
 def parse_runtime() -> tuple[str, int]:
@@ -1323,14 +1510,14 @@ def parse_runtime() -> tuple[str, int]:
 
 
 def run(host: str = "127.0.0.1", port: int = 8000) -> None:
-    server = ThreadingHTTPServer((host, port), RaceNightHandler)
-    print(f"Mess Race Night running at http://{host}:{port}/admin")
+    server = RaceServer((host, port), RaceNightHandler)
+    print(f"Deepdale Dog Track running at http://{host}:{port}/admin")
     print(f"TV display available at http://{host}:{port}/display")
     print(f"Punter login available at http://{host}:{port}/punter")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nStopping Mess Race Night.")
+        print("\nStopping Deepdale Dog Track.")
     finally:
         server.server_close()
 

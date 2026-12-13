@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel="icon" href="/hound.svg">
+    <title>Race control | Deepdale Dog Track</title>
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body>
+    <section id="adminView" class="admin-shell" hidden>
+      <header class="mast">
+        <div class="mast-inner">
+          <div class="brand" aria-label="Deepdale Dog Track"><img src="/hound.svg" alt=""><div>Deepdale<span>Dog Track</span></div></div>
+          <nav aria-label="Organiser">
+            <a href="#control">Race control</a>
+            <a href="#setup">Setup</a>
+          </nav>
+          <div class="admin-links">
+            <a href="/display" target="_blank" rel="noreferrer">TV display ↗</a>
+            <button id="adminLogoutButton" type="button">Log out</button>
+          </div>
+        </div>
+      </header>
+      <main class="admin-workspace" id="controlPanel">
+        <section class="race-bar">
+          <div>
+            <p id="adminEventTitle"></p>
+            <h1 id="raceTitle">Race 1</h1>
+          </div>
+          <strong class="status-pill" id="raceStatus"></strong>
+          <div class="metrics">
+            <div><span>Punters</span><strong id="sidePlayers">0</strong></div>
+            <div><span>Race pool</span><strong id="sidePool">0 MC</strong></div>
+            <div><span>Race limit</span><strong id="liveLimit">10 MC</strong></div>
+          </div>
+        </section>
+        <section class="action-strip">
+          <button id="openBettingButton" type="button">Open Betting</button>
+          <button id="startCountdownButton" type="button">Start Countdown</button>
+          <button id="closeBettingButton" type="button">Close Betting</button>
+          <button id="drawVideoButton" type="button">Draw Video</button>
+          <form id="resultForm" class="result-form">
+            <label>
+              <span>Winning trap</span>
+              <select id="winnerTrapSelect">
+                <option value="">From video</option>
+                <option value="1">Trap 1</option>
+                <option value="2">Trap 2</option>
+                <option value="3">Trap 3</option>
+                <option value="4">Trap 4</option>
+                <option value="5">Trap 5</option>
+                <option value="6">Trap 6</option>
+              </select>
+            </label>
+            <button id="declareResultButton" type="submit">Declare Result</button>
+          </form>
+          <button id="nextRaceButton" type="button">Next Race</button>
+          <button id="finaliseButton" type="button">Final Leaderboard</button>
+          <form id="limitForm" class="limit-form">
+            <label><span>Max per punter (MC)</span>
+              <input id="raceLimitInput" type="number" min="1" max="10000" required>
+            </label>
+            <button type="submit">Set limit</button>
+          </form>
+        </section>
+        <a href="#videos" id="videoWarning" hidden>Set the winning trap for a video before starting the countdown →</a>
+
+        <section class="race-area">
+          <div class="section-heading">
+            <div>
+              <p>Race Card</p>
+              <h3 id="raceCardTitle">Runners</h3>
+            </div>
+            <div id="selectedVideoBadge" class="video-badge">No video drawn</div>
+          </div>
+          <div id="dogGrid" class="dog-grid"></div>
+        </section>
+
+        <section class="admin-columns">
+          <div class="surface">
+            <div class="section-heading">
+              <div>
+                <p>Book</p>
+                <h3>Place bet</h3>
+              </div>
+              <strong id="bettingStateLabel">Open</strong>
+            </div>
+            <form id="betForm" class="control-form">
+              <label>
+                <span>Player</span>
+                <select id="betPlayerSelect"></select>
+              </label>
+              <div>
+                <span class="field-label">Trap</span>
+                <div id="trapSelector" class="trap-selector"></div>
+              </div>
+              <label>
+                <span>Stake</span>
+                <input id="betStakeInput" type="number" min="1" step="1" value="1">
+              </label>
+              <button class="primary" type="submit">Record Bet</button>
+            </form>
+          </div>
+
+          <div class="surface">
+            <div class="section-heading">
+              <div>
+                <p>Mess Coins</p>
+                <h3>Punters</h3>
+              </div>
+              <strong id="leaderLabel">-</strong>
+            </div>
+            <form id="playerForm" class="inline-form">
+              <input id="playerNameInput" placeholder="Punter name" aria-label="Punter name" required maxlength="80" autocomplete="off">
+              <input id="playerCoinsInput" aria-label="Starting MC" type="number" min="0" max="10000" step="1">
+              <button class="primary" type="submit">Add punter</button>
+            </form>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Ref</th>
+                    <th>Player</th>
+                    <th>Balance</th>
+                    <th>Staked</th>
+                    <th>Won</th>
+                    <th>Access</th>
+                  </tr>
+                </thead>
+                <tbody id="playersTable"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <section class="admin-columns">
+          <div class="surface">
+            <div class="section-heading">
+              <div>
+                <p>Ledger</p>
+                <h3 id="ledgerTitle">Current Bets</h3>
+              </div>
+              <strong id="poolLabel">0 coins</strong>
+            </div>
+            <div id="ledgerList" class="ledger-list"></div>
+          </div>
+
+          <div class="surface">
+            <div class="section-heading">
+              <div>
+                <p>Results</p>
+                <h3>Race history</h3>
+              </div>
+            </div>
+            <div id="historyList" class="history-list"></div>
+          </div>
+        </section>
+
+        <footer class="admin-footer">
+          <a href="/punter" target="_blank" rel="noreferrer">Open punter login ↗</a>
+          <a href="/api/export/ledger.csv">Export ledger CSV ↓</a>
+        </footer>
+      </main>
+      <main class="admin-workspace" id="setupPanel" hidden>
+        <div class="setup-heading">
+          <div><p>Race organiser</p><h1>Track setup</h1></div>
+          <a id="controlLink" href="#control">Back to race control</a>
+        </div>
+        <nav class="tabs" aria-label="Setup menu">
+          <a href="#setup">Event</a>
+          <a href="#dogs">Dogs</a>
+          <a href="#videos">Video library</a>
+        </nav>
+        <div id="eventSettings">
+          <section class="surface">
+            <div class="section-heading">
+              <div><p>Current event</p><h3 id="currentEventName"></h3></div>
+              <a href="/api/export/ledger.csv">Export ledger CSV ↓</a>
+            </div>
+            <form id="eventForm" class="settings-form">
+              <label>Event name<input id="eventNameInput" maxlength="100" required></label>
+              <label>Starting MC<input id="startingBalanceInput" type="number" min="1" max="10000" required></label>
+              <label>Default race limit (MC)<input id="maxRaceStakeInput" type="number" min="1" max="10000" required></label>
+              <button type="submit">Save settings</button>
+            </form>
+            <p class="note">Starting coins apply to new punters. Individual race limits take priority over the default.</p>
+          </section>
+          <section class="surface new-event">
+            <div class="section-heading">
+              <div><p>New event</p><h3>Create a race night</h3></div>
+            </div>
+            <form id="newEventForm" class="settings-form">
+              <label>Event name<input name="name" maxlength="100" value="Deepdale Dog Track" required></label>
+              <label>Number of races<input name="raceCount" type="number" min="1" max="30" value="10" required></label>
+              <label>Starting MC<input name="startingBalance" type="number" min="1" max="10000" value="25" required></label>
+              <label>Default limit (MC)<input name="maxRaceStake" type="number" min="1" max="10000" value="10" required></label>
+              <label>Countdown (seconds)<input name="bettingCountdownSeconds" type="number" min="1" max="3600" value="60" required></label>
+              <p class="note" id="drawSummary"></p>
+              <div class="create-row">
+                <p>Creating an event clears current punters, bets and results. Dog names and video settings carry over.</p>
+                <button class="primary" type="submit">Create event</button>
+              </div>
+            </form>
+          </section>
+          <section class="surface">
+            <div class="section-heading"><div><p>Race programme</p><h3>Limits by race</h3></div></div>
+            <div id="raceLimits" class="edit-list"></div>
+          </section>
+        </div>
+        <section class="surface" id="dogSettings" hidden>
+          <div class="section-heading">
+            <div><p>60 greyhounds</p><h3>Dog names</h3></div>
+            <input id="dogSearch" type="search" placeholder="Find a dog" aria-label="Find a dog">
+          </div>
+          <p class="note">Names update on upcoming races and open cards before the first bet or countdown. Existing bets and results keep their original names.</p>
+          <div id="dogList" class="edit-list"></div>
+          <p id="noDogs" hidden>No matching dogs.</p>
+        </section>
+        <section class="surface video-library" id="videoSettings" hidden>
+          <div class="section-heading">
+            <div><p>Race recordings</p><h3>Video library</h3></div>
+            <strong id="videoLibraryStatus"></strong>
+          </div>
+          <p class="note">Recordings in static/videos appear automatically. Preview each recording and set the winning trap once. Only ready videos enter the draw.</p>
+          <form id="videoForm" class="inline-form video-form">
+            <input id="videoTitleInput" aria-label="Video title" required placeholder="Video title" maxlength="100">
+            <input id="videoSourceInput" aria-label="Video path or address" required placeholder="/videos/race01.mp4 or https://..." maxlength="500">
+            <select id="videoWinnerInput" aria-label="Winning trap" required>
+              <option value="">Winner</option>
+              <option value="1">Trap 1</option>
+              <option value="2">Trap 2</option>
+              <option value="3">Trap 3</option>
+              <option value="4">Trap 4</option>
+              <option value="5">Trap 5</option>
+              <option value="6">Trap 6</option>
+            </select>
+            <button class="secondary" type="submit">Add Video</button>
+          </form>
+          <div id="videoList" class="video-list"></div>
+        </section>
+      </main>
+    </section>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <script src="/app.js" defer></script>
+  </body>
+</html>

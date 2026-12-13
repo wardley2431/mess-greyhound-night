@@ -7,6 +7,7 @@ const isDisplay = pathName.startsWith("/display");
 const isAdmin = pathName.startsWith("/admin");
 const isPunter = pathName === "/" || pathName.startsWith("/punter");
 
+const byId = (id) => document.getElementById(id);
 const els = {
   adminEventTitle: document.querySelector("#adminEventTitle"),
   eventForm: document.querySelector("#eventForm"),
@@ -14,11 +15,8 @@ const els = {
   startingBalanceInput: document.querySelector("#startingBalanceInput"),
   maxRaceStakeInput: document.querySelector("#maxRaceStakeInput"),
   adminLogoutButton: document.querySelector("#adminLogoutButton"),
-  sideRace: document.querySelector("#sideRace"),
-  sideStatus: document.querySelector("#sideStatus"),
   sidePlayers: document.querySelector("#sidePlayers"),
   sidePool: document.querySelector("#sidePool"),
-  raceKicker: document.querySelector("#raceKicker"),
   raceTitle: document.querySelector("#raceTitle"),
   raceStatus: document.querySelector("#raceStatus"),
   openBettingButton: document.querySelector("#openBettingButton"),
@@ -30,7 +28,6 @@ const els = {
   declareResultButton: document.querySelector("#declareResultButton"),
   nextRaceButton: document.querySelector("#nextRaceButton"),
   finaliseButton: document.querySelector("#finaliseButton"),
-  resetButton: document.querySelector("#resetButton"),
   raceCardTitle: document.querySelector("#raceCardTitle"),
   selectedVideoBadge: document.querySelector("#selectedVideoBadge"),
   dogGrid: document.querySelector("#dogGrid"),
@@ -94,7 +91,8 @@ let punterState = null;
 let selectedTrap = 1;
 let busy = false;
 const punterStorageKey = "messRacePunterLogin";
-const adminStorageKey = "messRaceAdminLogin";
+let revision = 0;
+let polling = false;
 
 function showToast(message) {
   toast.textContent = message;
@@ -146,7 +144,8 @@ function raceStatusLabel(race) {
 }
 
 function setValueWhenIdle(element, value) {
-  if (document.activeElement !== element) {
+  if (element.dataset.source !== String(value)) {
+    element.dataset.source = String(value);
     element.value = value;
   }
 }
@@ -169,7 +168,7 @@ function trapTotal(race, trap) {
 }
 
 function raceStakeLimit(source = state) {
-  return Number(source?.event?.maxRaceStake || 10000);
+  return Number(source?.currentRace?.maxRaceStake || source?.event?.maxRaceStake || 10000);
 }
 
 function raceStakeForPlayer(race, playerId) {
@@ -213,9 +212,13 @@ function toteReturn(race, trap) {
 }
 
 async function requestState() {
+  if (busy) return;
+  const version = revision;
   const endpoint = isDisplay ? "/api/state" : "/api/admin/state";
   const response = await fetch(endpoint, { cache: "no-store" });
   const result = await response.json();
+  if (version !== revision || busy) return;
+  if (response.status === 401 && isAdmin) return location.replace("/?login=admin");
   if (!response.ok || result.error) {
     throw new Error(result.error || "State request failed");
   }
@@ -226,6 +229,7 @@ async function requestState() {
 async function postAction(path, payload = {}) {
   if (busy) return;
   busy = true;
+  revision++;
   try {
     const response = await fetch(path, {
       method: "POST",
@@ -233,6 +237,7 @@ async function postAction(path, payload = {}) {
       body: JSON.stringify(payload),
     });
     const result = await response.json();
+    if (response.status === 401) return location.replace("/?login=admin");
     if (!response.ok || result.error) {
       throw new Error(result.error || "Action failed");
     }
@@ -257,6 +262,8 @@ function renderPlayerOptions() {
   const options = activePlayers.length
     ? activePlayers.map(optionHtml).join("")
     : '<option value="">No players</option>';
+  if (els.betPlayerSelect.dataset.options === options) return;
+  els.betPlayerSelect.dataset.options = options;
   els.betPlayerSelect.innerHTML = options;
 
   if (activePlayers.some((player) => player.id === previousBetPlayer)) {
@@ -281,16 +288,16 @@ function renderDogGrid(race) {
       const winner = race.winningTrap === entry.trap ? "winner" : "";
       return `
         <article class="dog-tile ${winner}">
-          <div class="trap-box trap-${entry.trap}">Trap ${entry.trap}</div>
+          <div class="trap-box trap-${entry.trap}">${entry.trap}</div>
           <h4>${escapeHtml(entry.name)}</h4>
           <div class="dog-meta">
             <span>Age ${entry.age}</span>
             <strong class="odds-value">${odds.label}</strong>
           </div>
           <div class="bet-meter">
-            <span style="width: ${Math.min(100, total.stake * 5)}%"></span>
+            <span style="width: ${100 * total.stake / (race.pool || 1)}%"></span>
           </div>
-          <p>${odds.detail} - ${total.bets} bets</p>
+          <p>${coins(total.stake)} · ${total.bets} ${total.bets === 1 ? "bet" : "bets"}</p>
         </article>
       `;
     })
@@ -321,7 +328,7 @@ function renderPlayers() {
 function setAdminBetLimit(race) {
   const player = state.players.find((item) => item.id === els.betPlayerSelect.value);
   const remaining = raceStakeRemaining(race, player);
-  const canPlace = isBettingAccepting(race) && player && remaining > 0;
+  const canPlace = state.event.status !== "final" && isBettingAccepting(race) && player && remaining > 0;
   const submitButton = els.betForm.querySelector('button[type="submit"]');
   els.betStakeInput.max = remaining;
   els.betStakeInput.disabled = !canPlace;
@@ -413,35 +420,102 @@ function renderVideoLibrary() {
     .join("") || '<div class="empty-state">No videos in library</div>';
 }
 
+function adminPage() {
+  const hash = location.hash;
+  const setup = ["#setup", "#dogs", "#videos"].includes(hash);
+  byId("controlPanel").hidden = setup;
+  byId("setupPanel").hidden = !setup;
+  byId("eventSettings").hidden = hash !== "#setup";
+  byId("dogSettings").hidden = hash !== "#dogs";
+  byId("videoSettings").hidden = hash !== "#videos";
+  document.querySelectorAll("nav a").forEach((link) => {
+    const selected = link.closest(".mast") ? (setup ? "#setup" : "#control") : hash;
+    if (link.hash === selected) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  });
+  if (state) renderAdmin();
+  window.scrollTo(0, 0);
+}
+
+function filterDogs() {
+  const query = byId("dogSearch").value.trim().toLowerCase();
+  let visible = 0;
+  for (const form of byId("dogList").children) {
+    form.hidden = !form.elements.dogName.value.toLowerCase().includes(query);
+    if (!form.hidden) visible++;
+  }
+  byId("noDogs").hidden = Boolean(visible);
+}
+
+function renderSetup() {
+  const event = state.event;
+  byId("currentEventName").textContent = event.name;
+  byId("controlLink").textContent = `Race ${event.currentRaceNumber} · ${raceStatusLabel(currentRace())} →`;
+  setValueWhenIdle(els.eventNameInput, event.name);
+  setValueWhenIdle(els.startingBalanceInput, event.startingBalance);
+  setValueWhenIdle(els.maxRaceStakeInput, event.maxRaceStake);
+  const limits = byId("raceLimits");
+  const dogs = byId("dogList");
+  if (limits.childElementCount !== state.races.length) {
+    limits.innerHTML = state.races.map(({raceNumber: n}) => `
+      <form data-race="${n}">
+        <div><strong>Race ${n}</strong><small></small></div>
+        <input aria-label="Race ${n} limit in MC" type="number" name="limit" min="1" max="10000" required>
+        <button type="submit">Set limit</button>
+      </form>`).join("");
+  }
+  state.races.forEach((race, i) => {
+    const form = limits.children[i];
+    const locked = event.status === "final" || !["pending", "open"].includes(race.status);
+    form.querySelector("small").textContent = `${coins(race.maxRaceStake)} · ${statusLabel(race.status)}`;
+    setValueWhenIdle(form.elements.limit, race.maxRaceStake);
+    form.elements.limit.disabled = form.querySelector("button").disabled = locked;
+  });
+  if (!dogs.childElementCount) {
+    dogs.innerHTML = state.dogs.map(({dogId: id}) => `
+      <form data-dog="${id}">
+        <span>${String(id).padStart(2, "0")}</span>
+        <input aria-label="Dog ${id} name" name="dogName" maxlength="32" required>
+        <button type="submit">Save</button>
+      </form>`).join("");
+  }
+  state.dogs.forEach((dog, i) => setValueWhenIdle(dogs.children[i].elements.dogName, dog.name));
+  renderVideoLibrary();
+}
+
 function renderAdmin() {
   const race = currentRace();
   if (!race) return;
   const activePlayers = state.players.filter((player) => player.active);
-  const leader = state.leaderboard[0];
-  const status = statusLabel(race.status);
   const liveStatus = raceStatusLabel(race);
-
+  const isFinal = state.event.status === "final";
+  if (!byId("setupPanel").hidden) {
+    renderSetup();
+    return;
+  }
   els.adminEventTitle.textContent = state.event.name;
-  setValueWhenIdle(els.eventNameInput, state.event.name);
-  setValueWhenIdle(els.startingBalanceInput, state.event.startingBalance);
-  setValueWhenIdle(els.maxRaceStakeInput, raceStakeLimit());
   setValueWhenIdle(els.playerCoinsInput, state.event.startingBalance);
-  els.sideRace.textContent = `${race.raceNumber}/${state.races.length}`;
-  els.sideStatus.textContent = state.event.status === "final" ? "Final" : liveStatus;
+  const raceInput = byId("raceLimitInput");
+  if (raceInput.dataset.number !== String(race.raceNumber)) {
+    raceInput.dataset.number = race.raceNumber;
+    delete raceInput.dataset.source;
+  }
+  setValueWhenIdle(raceInput, raceStakeLimit());
+  byId("liveLimit").textContent = coins(raceStakeLimit());
   els.sidePlayers.textContent = activePlayers.length;
-  els.sidePool.textContent = coins(state.totalCoinPool);
-  els.raceTitle.textContent = `Race ${race.raceNumber}`;
-  els.raceStatus.textContent = liveStatus;
+  els.sidePool.textContent = coins(race.pool);
+  els.raceTitle.textContent = `Race ${race.raceNumber} of ${state.races.length}`;
+  els.raceStatus.textContent = isFinal ? "Final standings" : liveStatus;
   els.raceStatus.dataset.status = race.status;
   els.raceCardTitle.textContent = race.winningTrap
     ? `Winner: Trap ${race.winningTrap}`
-    : "Six Dog Lineup";
+    : "Runners";
   els.bettingStateLabel.textContent = `${liveStatus} - Max ${coins(raceStakeLimit())}`;
 
   const selected = race.selectedVideo;
   els.selectedVideoBadge.textContent = selected
     ? `${selected.title}${race.winningTrap ? ` - Trap ${race.winningTrap}` : ""}`
-    : race.autoDrawError || "No video drawn";
+    : race.autoDrawError || `${state.videoLibrary.filter(v => v.ready).length} videos ready`;
 
   const isRaceOpen = race.status === "open";
   const isOpen = isBettingAccepting(race);
@@ -451,7 +525,17 @@ function renderAdmin() {
   const isBlankDemoVideo = race.status === "video" && selected && !selected.source && !race.winningTrap;
   const isVideo = race.status === "video";
   const isResulted = race.status === "resulted";
-  const isFinal = state.event.status === "final";
+  byId("limitForm").hidden = isFinal || !isRaceOpen;
+  byId("videoWarning").hidden = hasReadyVideo || isFinal;
+  els.startCountdownButton.hidden = isFinal || !isRaceOpen || isCountdownRunning;
+  els.startCountdownButton.textContent = `Start countdown · ${state.event.bettingCountdownSeconds}s`;
+  els.openBettingButton.hidden = isFinal || !isClosed;
+  els.closeBettingButton.hidden = isFinal || !isRaceOpen;
+  els.drawVideoButton.hidden = isFinal || !(isClosed || isBlankDemoVideo);
+  els.resultForm.hidden = isFinal || !isVideo || isBlankDemoVideo;
+  els.nextRaceButton.hidden = isFinal || !isResulted || race.raceNumber === state.races.length;
+  els.finaliseButton.hidden = isFinal;
+  document.querySelector(".action-strip").hidden = isFinal;
   els.openBettingButton.disabled = isFinal || !["pending", "closed"].includes(race.status) || selected || race.winningTrap;
   els.startCountdownButton.disabled = isFinal || !isRaceOpen || isCountdownRunning || selected || race.winningTrap || !hasReadyVideo;
   els.closeBettingButton.disabled = isFinal || !isRaceOpen;
@@ -464,7 +548,7 @@ function renderAdmin() {
   });
   if (race.winningTrap) {
     els.winnerTrapSelect.value = String(race.winningTrap);
-  } else if (selected) {
+  } else if (!selected) {
     els.winnerTrapSelect.value = "";
   }
 
@@ -474,12 +558,6 @@ function renderAdmin() {
   setAdminBetLimit(race);
   renderLedger(race);
   renderHistory();
-  renderVideoLibrary();
-  if (leader) {
-    els.raceKicker.textContent = `Leader #${leader.reference} ${leader.name}`;
-  } else {
-    els.raceKicker.textContent = "Current Race";
-  }
 }
 
 function videoMarkup(video) {
@@ -547,7 +625,36 @@ function playDisplayVideo() {
   });
 }
 
+function sizeDisplay() {
+  const viewport = window.visualViewport;
+  const width = Math.floor(viewport?.width || window.innerWidth);
+  const height = Math.floor(viewport?.height || window.innerHeight);
+  const requested = new URLSearchParams(location.search).get("safe");
+  const safe = requested && Number.isFinite(Number(requested))
+    ? Math.max(0, Math.min(8, Number(requested))) / 100 : 0.025;
+  const unit = Math.min(height, width / 1.65) * (1 - safe * 2) / 100;
+  for (const [key, value] of Object.entries({
+    "screen-w": width, "screen-h": height, "safe-x": width * safe, "safe-y": height * safe, u: unit,
+  })) displayView.style.setProperty("--" + key, value + "px");
+  fitRunnerNames();
+}
+
+function fitRunnerNames() {
+  if (els.tvMain.hidden) return;
+  const rows = [...els.tvDogs.children];
+  for (const row of rows) row.style.fontSize = "";
+  for (let step = 1; step <= 8; step++) {
+    const tall = rows.filter(row => row.children[1].scrollHeight > row.clientHeight * .92 ||
+      row.scrollWidth > row.clientWidth + 1);
+    if (!tall.length) break;
+    for (const row of tall) row.style.fontSize = (100 - step * 5) + "%";
+  }
+}
+
 function renderTvDogs(race) {
+  const key = JSON.stringify([race.lineup, race.totalsByTrap, race.status, race.winningTrap]);
+  if (els.tvDogs.dataset.key === key) return;
+  els.tvDogs.dataset.key = key;
   els.tvDogs.innerHTML = race.lineup
     .map((entry) => {
       const total = trapTotal(race, entry.trap);
@@ -565,6 +672,7 @@ function renderTvDogs(race) {
       `;
     })
     .join("");
+  fitRunnerNames();
 }
 
 function renderTvBigBets(race) {
@@ -582,7 +690,7 @@ function renderTvBigBets(race) {
         <span>${index + 1}</span>
         <div>
           <strong>${escapeHtml(bet.playerName)}</strong>
-          <em>Punter #${bet.playerReference} - Trap ${bet.trap} - ${escapeHtml(bet.dogName)}</em>
+          <em>Trap ${bet.trap} · ${escapeHtml(bet.dogName)}</em>
         </div>
         <b>${coins(bet.stake)}</b>
       </div>
@@ -613,8 +721,9 @@ function renderDisplay() {
   if (!race) return;
   const showRaceVideo = state.event.status !== "final" && race.status === "video" && race.selectedVideo;
 
-  els.tvKicker.textContent = state.event.name;
-  els.tvRaceTitle.textContent = `Race ${race.raceNumber}`;
+  els.tvKicker.textContent = state.event.name === "Deepdale Dog Track" ? "Race night" : state.event.name;
+  byId("tvLimit").textContent = coins(raceStakeLimit());
+  els.tvRaceTitle.textContent = `Race ${race.raceNumber} of ${state.races.length}`;
   els.tvHeader.hidden = showRaceVideo;
   const hideTvStatus = showRaceVideo;
   els.tvStatus.hidden = hideTvStatus;
@@ -624,13 +733,15 @@ function renderDisplay() {
       ? "Final Standings"
       : raceStatusLabel(race);
   els.tvStatus.dataset.status = race.status;
+  els.tvMain.hidden = state.event.status === "final";
   els.tvPool.textContent = coins(race.pool);
-  els.tvBetCount.textContent = `${race.bets.length.toLocaleString()} bets`;
+  els.tvBetCount.textContent = `${race.bets.length.toLocaleString()} ${race.bets.length === 1 ? "bet" : "bets"}`;
   renderTvLeaderboard(els.tvLeaderboard, { ticker: true });
   renderTvDogs(race);
   renderTvBigBets(race);
 
   if (state.event.status === "final") {
+    setVideoStage("", "final");
     els.tvMain.hidden = true;
     els.finalBoard.hidden = false;
     els.finalTitle.textContent = state.event.name;
@@ -657,7 +768,8 @@ function renderDisplay() {
   } else {
     setVideoStage(`
       <div class="video-placeholder">
-        <span>${escapeHtml(raceStatusLabel(race))}</span>
+        <span>${race.bettingClosesAt ? "Betting closes in" : "Deepdale Dog Track"}</span>
+        <strong>${escapeHtml(countdownLabel(race.bettingClosesAt) || raceStatusLabel(race))}</strong>
       </div>
     `, `status-${race.raceNumber}-${race.status}-${race.bettingClosesAt || ""}-${raceStatusLabel(race)}`);
   }
@@ -680,20 +792,9 @@ function setPunterCredentials(reference, pin) {
 function clearPunterCredentials() {
   localStorage.removeItem(punterStorageKey);
   punterState = null;
-  els.punterLoginForm.hidden = false;
+  byId("loginGate").hidden = false;
+  punterView.classList.remove("signed-in");
   els.punterBetPanel.hidden = true;
-}
-
-function hasAdminLogin() {
-  return localStorage.getItem(adminStorageKey) === "true";
-}
-
-function setAdminLogin() {
-  localStorage.setItem(adminStorageKey, "true");
-}
-
-function clearAdminLogin() {
-  localStorage.removeItem(adminStorageKey);
 }
 
 async function requestLogin(payload) {
@@ -711,17 +812,21 @@ async function requestPunterPublicHeader() {
   const response = await fetch("/api/state", { cache: "no-store" });
   const result = await response.json();
   if (!response.ok || result.error) throw new Error(result.error || "State request failed");
-  els.punterEventName.textContent = result.event.name;
+  byId("loginEvent").textContent = location.search.includes("login=admin") ? "Organiser access" :
+    result.event.name === "Deepdale Dog Track" ? "Race night" : result.event.name;
 }
 
 async function postPunter(path, payload = {}) {
+  const version = revision;
   const response = await fetch(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
   const result = await response.json();
+  if (response.status === 401 || response.status === 403) clearPunterCredentials();
   if (!response.ok || result.error) throw new Error(result.error || "Punter request failed");
+  if (!getPunterCredentials() || (path.endsWith("/state") && (busy || version !== revision))) return;
   punterState = result;
   renderPunter();
 }
@@ -735,7 +840,6 @@ async function requestPunterState() {
   try {
     await postPunter("/api/punter/state", credentials);
   } catch (error) {
-    clearPunterCredentials();
     showToast(error.message);
   }
 }
@@ -861,9 +965,11 @@ function renderPunter() {
   const remaining = raceStakeRemaining(race, player, punterState);
   const canBet = isBettingAccepting(race) && remaining > 0 && punterState.event.status !== "final";
 
-  els.punterLoginForm.hidden = true;
+  byId("loginGate").hidden = true;
+  punterView.classList.add("signed-in");
   els.punterBetPanel.hidden = false;
-  els.punterEventName.textContent = punterState.event.name;
+  els.punterEventName.textContent = punterState.event.name === "Deepdale Dog Track" ? "" : punterState.event.name;
+  byId("punterCap").textContent = `Limit · ${coins(raceStakeLimit(punterState))} per punter`;
   els.punterRefLabel.textContent = `Punter #${player.reference}`;
   els.punterName.textContent = player.name;
   els.punterBalance.textContent = coins(player.balance);
@@ -871,7 +977,7 @@ function renderPunter() {
   els.punterRaceStatus.textContent = punterState.event.status === "final" ? "Final Standings" : raceStatusLabel(race);
   els.punterRaceStatus.dataset.status = race.status;
   els.punterRaceTitle.textContent = `Race ${race.raceNumber}`;
-  els.punterRaceCardTitle.textContent = `Race ${race.raceNumber} Runners`;
+  els.punterRaceCardTitle.textContent = race.winningDog ? `Winner · ${race.winningDog}` : "Race card";
 
   renderPunterDogs(race, canBet, remaining);
   renderPunterCurrentBets();
@@ -897,7 +1003,7 @@ function wireAdminEvents() {
       name: els.eventNameInput.value,
       startingBalance: Number(els.startingBalanceInput.value),
       maxRaceStake: Number(els.maxRaceStakeInput.value),
-    });
+    }).then(result => { if (result) showToast("Event settings saved"); });
   });
 
   els.openBettingButton.addEventListener("click", () => {
@@ -991,7 +1097,8 @@ function wireAdminEvents() {
       title: els.videoTitleInput.value,
       source: els.videoSourceInput.value,
       winningTrap: Number(els.videoWinnerInput.value),
-    }).then(() => {
+    }).then((result) => {
+      if (!result) return;
       els.videoTitleInput.value = "";
       els.videoSourceInput.value = "";
     });
@@ -1016,19 +1123,58 @@ function wireAdminEvents() {
     });
   });
 
-  els.resetButton.addEventListener("click", () => {
-    if (!window.confirm("Reset the night and clear all players, bets, and results?")) return;
-    postAction("/api/event/reset", {
-      name: els.eventNameInput.value || state.event.name,
-      startingBalance: Number(els.startingBalanceInput.value || state.event.startingBalance),
-      maxRaceStake: Number(els.maxRaceStakeInput.value || raceStakeLimit()),
-      raceCount: state.races.length || 10,
+  window.addEventListener("hashchange", adminPage);
+  adminPage();
+  byId("dogSearch").addEventListener("input", filterDogs);
+  byId("dogList").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const form = event.target;
+    const result = await postAction("/api/dogs/rename", {
+      dogId: Number(form.dataset.dog), name: form.elements.dogName.value,
     });
+    if (result) {
+      form.elements.dogName.value = result.dogs.find(d => d.dogId === Number(form.dataset.dog)).name;
+      showToast("Dog name saved");
+      filterDogs();
+    }
+  });
+  async function saveLimit(event) {
+    event.preventDefault();
+    const form = event.target;
+    const n = Number(form.dataset.race || currentRace().raceNumber);
+    const input = form.querySelector("input");
+    const result = await postAction("/api/races/limit", { raceNumber: n, maxRaceStake: Number(input.value) });
+    if (result) showToast(`Race ${n} limit saved · ${coins(input.value)} per punter`);
+  }
+  byId("limitForm").addEventListener("submit", saveLimit);
+  byId("raceLimits").addEventListener("submit", saveLimit);
+  const newEvent = byId("newEventForm");
+  function drawSummary() {
+    const n = Number(newEvent.elements.raceCount.value);
+    byId("drawSummary").textContent = n > 10
+      ? "All 60 dogs run once before the roster is shuffled again for race 11 and race 21."
+      : "Six different dogs per race. No repeats during this event.";
+  }
+  newEvent.elements.raceCount.addEventListener("input", drawSummary);
+  drawSummary();
+  newEvent.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const data = Object.fromEntries(new FormData(newEvent));
+    if (!window.confirm(`Create “${data.name}” with ${data.raceCount} races? This clears the current ${state.players.length} punters, all bets and all results. Export the ledger first if needed.`)) return;
+    const result = await postAction("/api/event/reset", data);
+    if (!result) return;
+    selectedTrap = 1;
+    for (const input of document.querySelectorAll("input[data-source]")) delete input.dataset.source;
+    byId("dogSearch").value = "";
+    filterDogs();
+    location.hash = "control";
+    showToast("Event created. Betting is open for race 1.");
   });
 
-  els.adminLogoutButton.addEventListener("click", () => {
-    clearAdminLogin();
-    window.location.href = "/";
+  els.adminLogoutButton.addEventListener("click", async () => {
+    const response = await fetch("/api/logout", {method: "POST"});
+    if (response.ok) location.replace("/");
+    else showToast("Log out failed. Please try again.");
   });
 }
 
@@ -1040,7 +1186,6 @@ function wirePunterEvents() {
     try {
       const result = await requestLogin({ reference, pin });
       if (result.role === "admin") {
-        setAdminLogin();
         clearPunterCredentials();
         window.location.href = "/admin";
         return;
@@ -1087,6 +1232,9 @@ function wirePunterEvents() {
       clearPunterCredentials();
       return;
     }
+    if (busy) return;
+    revision++;
+    busy = true;
     try {
       await postPunter("/api/punter/bet", {
         ...credentials,
@@ -1094,8 +1242,11 @@ function wirePunterEvents() {
         trap: Number(form.dataset.punterTrap),
         stake: Number(form.elements.stake.value),
       });
+      showToast(`Bet placed on trap ${form.dataset.punterTrap}`);
     } catch (error) {
       showToast(error.message);
+    } finally {
+      busy = false;
     }
   });
 
@@ -1105,44 +1256,45 @@ function wirePunterEvents() {
   });
 }
 
-async function boot() {
-  if (isAdmin && !hasAdminLogin()) {
-    window.location.replace("/");
-    return;
+async function refresh() {
+  if (polling || busy) return;
+  polling = true;
+  try {
+    if (isPunter) {
+      if (getPunterCredentials() && !location.search.includes("login=admin")) {
+        await requestPunterState();
+      }
+    } else {
+      await requestState();
+    }
+  } catch (error) {
+    showToast(error.message);
+  } finally {
+    polling = false;
   }
+}
 
-  adminView.hidden = !isAdmin;
-  displayView.hidden = !isDisplay;
-  punterView.hidden = !isPunter;
-
+async function boot() {
+  if (adminView) adminView.hidden = !isAdmin;
+  if (displayView) displayView.hidden = !isDisplay;
+  if (punterView) punterView.hidden = !isPunter;
   if (isPunter) {
     wirePunterEvents();
-    await requestPunterPublicHeader();
     const credentials = getPunterCredentials();
-    if (credentials) {
-      if (window.location.pathname === "/") {
-        window.location.replace("/punter");
-        return;
-      }
-      els.punterReferenceInput.value = credentials.reference;
-      await requestPunterState();
+    if (credentials && location.pathname === "/" && !location.search.includes("login=admin")) {
+      location.replace("/punter");
+      return;
     }
-    setInterval(() => {
-      requestPunterPublicHeader().catch(() => {});
-      if (getPunterCredentials()) {
-        requestPunterState().catch((error) => showToast(error.message));
-      }
-    }, 1000);
-    return;
+    if (!credentials || location.pathname === "/") requestPunterPublicHeader().catch(() => {});
   }
-
-  if (isAdmin) {
-    wireAdminEvents();
+  if (isAdmin) wireAdminEvents();
+  if (isDisplay) {
+    sizeDisplay();
+    window.addEventListener("resize", sizeDisplay);
+    window.visualViewport?.addEventListener("resize", sizeDisplay);
   }
-  await requestState();
-  setInterval(() => {
-    requestState().catch((error) => showToast(error.message));
-  }, isDisplay || isAdmin ? 1000 : 2500);
+  await refresh();
+  setInterval(refresh, 1000);
 }
 
 boot().catch((error) => showToast(error.message));
